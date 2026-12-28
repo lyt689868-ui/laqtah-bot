@@ -1,10 +1,12 @@
 import asyncio
+import json
 import logging
 import os
 import re
 import tempfile
+import urllib.parse
 import urllib.request
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Optional
 from uuid import uuid4
 
 import yt_dlp
@@ -22,6 +24,10 @@ logging.basicConfig(
     format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
     level=logging.INFO,
 )
+# كتم سجلات httpx وhttpcore لتجنب تسريب أي روابط حساسة
+logging.getLogger("httpx").setLevel(logging.WARNING)
+logging.getLogger("httpcore").setLevel(logging.WARNING)
+
 logger = logging.getLogger(__name__)
 
 TIKTOK_PATTERN = re.compile(
@@ -83,46 +89,78 @@ def download_tiktok_video(url: str, out_dir: str, quality: str) -> str:
     return file_path
 
 
+def extract_tiktok_images_via_tikwm(url: str) -> List[str]:
+    """احتياطي لاستخراج صور منشورات الكاروسيل (Photo Mode) عبر TikWM API."""
+    api_url = f"https://www.tikwm.com/api/?url={urllib.parse.quote(url, safe='')}"
+    req = urllib.request.Request(
+        api_url,
+        headers={
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+            "Accept": "application/json",
+        },
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=20) as resp:
+            payload = json.loads(resp.read().decode("utf-8", errors="ignore"))
+    except Exception as exc:
+        logger.warning("TikWM fallback failed: %s", exc)
+        return []
+
+    data = payload.get("data") if isinstance(payload, dict) else None
+    if not isinstance(data, dict):
+        return []
+
+    images = data.get("images")
+    if isinstance(images, list) and images:
+        cleaned: List[str] = []
+        for item in images:
+            if isinstance(item, str) and item.startswith("http") and item not in cleaned:
+                cleaned.append(item)
+        return cleaned
+
+    return []
+
+
 def extract_tiktok_images(url: str) -> List[str]:
-    ydl_opts = {
-        "skip_download": True,
-        "noplaylist": True,
-        "quiet": True,
-        "no_warnings": True,
-    }
     urls: List[str] = []
-    with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-        info = ydl.extract_info(url, download=False)
 
-    def collect_from_entry(entry: dict) -> None:
-        if not isinstance(entry, dict):
-            return
-        # بعض نسخ yt-dlp تضع صور منشورات تيك توك في formats أو thumbnails أو entries
-        if isinstance(entry.get("entries"), list):
-            for sub in entry["entries"]:
-                collect_from_entry(sub)
-            return
+    # 1) محاولة yt-dlp أولاً (مع تجاهل الخطأ للانتقال للبديل)
+    try:
+        ydl_opts = {
+            "skip_download": True,
+            "noplaylist": True,
+            "quiet": True,
+            "no_warnings": True,
+        }
+        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+            info = ydl.extract_info(url, download=False)
 
-        formats = entry.get("formats") or []
-        for fmt in formats:
-            if not isinstance(fmt, dict):
-                continue
-            vcodec = fmt.get("vcodec")
-            ext = (fmt.get("ext") or "").lower()
-            fmt_url = fmt.get("url")
-            if fmt_url and (vcodec == "none" or ext in ("jpg", "jpeg", "png", "webp")):
-                if fmt_url not in urls:
-                    urls.append(fmt_url)
+        def collect_from_entry(entry: dict) -> None:
+            if not isinstance(entry, dict):
+                return
+            if isinstance(entry.get("entries"), list):
+                for sub in entry["entries"]:
+                    collect_from_entry(sub)
+                return
 
-        if not urls:
-            thumbs = entry.get("thumbnails") or []
-            for th in thumbs:
-                if isinstance(th, dict) and th.get("url"):
-                    u = th["url"]
-                    if u not in urls:
-                        urls.append(u)
+            for fmt in entry.get("formats") or []:
+                if not isinstance(fmt, dict):
+                    continue
+                vcodec = fmt.get("vcodec")
+                ext = (fmt.get("ext") or "").lower()
+                fmt_url = fmt.get("url")
+                if fmt_url and (vcodec == "none" or ext in ("jpg", "jpeg", "png", "webp")):
+                    if fmt_url not in urls:
+                        urls.append(fmt_url)
 
-    collect_from_entry(info)
+        collect_from_entry(info)
+    except Exception as exc:
+        logger.warning("yt-dlp image extraction failed, trying fallback: %s", exc)
+
+    # 2) بديل الكاروسيل إذا لم يرجع yt-dlp صوراً
+    if not urls:
+        urls = extract_tiktok_images_via_tikwm(url)
+
     return urls
 
 
@@ -130,7 +168,10 @@ def download_image_file(img_url: str, out_dir: str, idx: int) -> Optional[str]:
     try:
         req = urllib.request.Request(
             img_url,
-            headers={"User-Agent": "Mozilla/5.0"},
+            headers={
+                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+                "Referer": "https://www.tiktok.com/",
+            },
         )
         with urllib.request.urlopen(req, timeout=20) as resp:
             content_type = (resp.headers.get("Content-Type") or "").lower()
@@ -140,7 +181,7 @@ def download_image_file(img_url: str, out_dir: str, idx: int) -> Optional[str]:
             elif "webp" in content_type:
                 ext = ".webp"
             data = resp.read()
-        if not data:
+        if not data or len(data) < 200:
             return None
         path = os.path.join(out_dir, f"photo_{idx}{ext}")
         with open(path, "wb") as f:
@@ -171,7 +212,6 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     token = uuid4().hex[:12]
     PENDING_URLS[token] = url
 
-    # إبقاء حجم القاموس المؤقت محدوداً
     if len(PENDING_URLS) > 500:
         oldest_keys = list(PENDING_URLS.keys())[:-250]
         for k in oldest_keys:
