@@ -1,34 +1,54 @@
 import os
 import re
+import tempfile
 from telegram import Update
-from telegram.ext import ApplicationBuilder, CommandHandler, MessageHandler, ContextTypes, filters
+from telegram.ext import ApplicationBuilder, MessageHandler, CommandHandler, ContextTypes, filters
+import yt_dlp
 
-TIKTOK_PATTERN = re.compile(r"https?://(?:www\.|vm\.|vt\.)?tiktok\.com/\S+", re.IGNORECASE)
-
-
-async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    await update.message.reply_text(
-        "أهلاً بك في 『Laqtah HD』. أرسل رابط تيك توك لتلاوة قرآنية وسأتحقق منه."
-    )
+TIKTOK_PATTERN = re.compile(r"https?://(?:www\.|vm\.|vt\.)?tiktok\.com/\S+")
 
 
-async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await update.message.reply_text("أهلاً بك في 『Laqtah HD』. أرسل رابط تيك توك لتحميل الفيديو.")
+
+
+def download_tiktok_video(url: str, out_dir: str) -> str:
+    ydl_opts = {
+        "outtmpl": os.path.join(out_dir, "%(id)s.%(ext)s"),
+        "format": "mp4/best",
+        "noplaylist": True,
+        "quiet": True,
+        "socket_timeout": 20,
+    }
+    with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+        info = ydl.extract_info(url, download=True)
+        return ydl.prepare_filename(info)
+
+
+async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     text = update.message.text or ""
     match = TIKTOK_PATTERN.search(text)
     if not match:
-        await update.message.reply_text("يرجى إرسال رابط تيك توك صالح.")
+        await update.message.reply_text("أرسل رابط تيك توك صالح.")
         return
 
     url = match.group(0)
-    await update.message.reply_text(
-        f"تم استلام الرابط: {url}\nجاري تجهيز خطوة التحميل والفلترة القرآنية."
-    )
+    status_msg = await update.message.reply_text("جاري تحميل الفيديو...")
+
+    try:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            file_path = download_tiktok_video(url, tmp_dir)
+            with open(file_path, "rb") as video_file:
+                await update.message.reply_video(video=video_file)
+        await status_msg.delete()
+    except Exception as e:
+        await status_msg.edit_text(f"تعذر تحميل الفيديو: {str(e)[:200]}")
 
 
-def main() -> None:
+def main():
     token = os.getenv("BOT_TOKEN")
     if not token:
-        raise RuntimeError("يرجى ضبط متغير البيئة BOT_TOKEN قبل التشغيل.")
+        raise RuntimeError("BOT_TOKEN غير مضبوط.")
 
     app = ApplicationBuilder().token(token).build()
     app.add_handler(CommandHandler("start", start))
