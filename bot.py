@@ -40,7 +40,8 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
             file_path = download_tiktok_video(url, tmp_dir)
             with open(file_path, "rb") as video_file:
                 await update.message.reply_video(video=video_file)
-        await status_msg.delete()
+ await update.message.reply_text("اللهم صل وسلم على نبينا محمد ﷺ")
+await status_msg.delete()
     except Exception as e:
         await status_msg.edit_text(f"تعذر تحميل الفيديو: {str(e)[:200]}")
 
